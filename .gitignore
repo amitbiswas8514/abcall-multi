@@ -1,0 +1,23 @@
+# Gradle / Android build outputs
+.gradle/
+.idea/
+**/build/
+local.properties
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+*.log
+
+# Server runtime data
+server/abcall/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.zip
+.env
+
+# OS
+.DS_Store
+Thumbs.db
