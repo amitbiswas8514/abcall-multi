@@ -64,6 +64,11 @@ if ($action === 'upload_chunk' && $method === 'POST') {
     if ($callId === false) {
         call_json(['error' => 'Valid call_id required.'], 400);
     }
+    $chk = call_db()->prepare('SELECT id FROM calls WHERE id = ? AND target_device_id = ?');
+    $chk->execute([$callId, $device['id']]);
+    if (! $chk->fetch()) {
+        call_json(['error' => 'Call not found for this device.'], 404);
+    }
     $raw = file_get_contents('php://input');
     if ($raw === false || strlen($raw) === 0) {
         call_json(['error' => 'Empty audio payload.'], 400);
@@ -72,8 +77,12 @@ if ($action === 'upload_chunk' && $method === 'POST') {
         call_json(['error' => 'Chunk too large.'], 413);
     }
     $target = $streamDir.DIRECTORY_SEPARATOR.'call_'.$callId.'.wav';
-    // Keep latest rolling chunk (simple & fast for browser <audio> playback)
-    file_put_contents($target, $raw);
+    // Atomic write so readers never get a partially written WAV file
+    $tmp = $target.'.tmp';
+    if (file_put_contents($tmp, $raw, LOCK_EX) === false || ! @rename($tmp, $target)) {
+        @unlink($tmp);
+        call_json(['error' => 'Failed to store audio chunk.'], 500);
+    }
     call_json(['ok' => true, 'call_id' => $callId, 'bytes' => strlen($raw)]);
 }
 
@@ -90,8 +99,40 @@ if ($action === 'stream') {
         http_response_code(404);
         exit('No audio streamed yet for this call.');
     }
+    $size = filesize($path);
     header('Content-Type: audio/wav');
+    header('Content-Length: '.$size);
+    header('Accept-Ranges: bytes');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    readfile($path);
+    exit;
+}
+
+// Admin previews/plays a pre-recorded clip in the dashboard browser (local JS playback)
+if ($action === 'preview') {
+    call_require_admin();
+    $file = basename((string) ($_GET['file'] ?? ''));
+    if (! preg_match('/^[a-zA-Z0-9._-]+$/', $file)) {
+        http_response_code(400);
+        exit('Invalid filename');
+    }
+    $path = $audioDir.DIRECTORY_SEPARATOR.$file;
+    if (! is_file($path)) {
+        http_response_code(404);
+        exit('Audio file not found.');
+    }
+    $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+    $mime = match ($ext) {
+        'mp3' => 'audio/mpeg',
+        'wav' => 'audio/wav',
+        'm4a' => 'audio/mp4',
+        'ogg' => 'audio/ogg',
+        default => 'application/octet-stream',
+    };
+    header('Content-Type: '.$mime);
     header('Content-Length: '.filesize($path));
+    header('Accept-Ranges: bytes');
+    header('Cache-Control: private, max-age=300');
     readfile($path);
     exit;
 }
@@ -126,6 +167,7 @@ if ($action === 'upload' && $method === 'POST') {
     $orig = substr(basename((string) $f['name']), 0, 120);
     $pdo->prepare('INSERT INTO audio_clips (filename, original_name, size_bytes, created_at) VALUES (?, ?, ?, ?)')
         ->execute([$safeName, $orig, (int) $f['size'], time()]);
+    call_log('info', 'audio', "Uploaded audio clip: {$orig}");
     call_json(['ok' => true, 'filename' => $safeName, 'original_name' => $orig], 201);
 }
 
@@ -145,6 +187,7 @@ if ($action === 'delete' && $method === 'POST') {
     if ($file) {
         @unlink($audioDir.DIRECTORY_SEPARATOR.basename((string) $file));
         $pdo->prepare('DELETE FROM audio_clips WHERE id = ?')->execute([$id]);
+        call_log('info', 'audio', "Deleted audio clip #{$id} ({$file})");
     }
     call_json(['ok' => true]);
 }

@@ -64,6 +64,7 @@ function call_db(): PDO
         token_hash TEXT NOT NULL UNIQUE,
         device_id TEXT UNIQUE,
         active INTEGER NOT NULL DEFAULT 1,
+        auto_answer INTEGER NOT NULL DEFAULT 0,
         last_seen INTEGER,
         battery_level INTEGER,
         app_version TEXT,
@@ -76,6 +77,7 @@ function call_db(): PDO
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         target_device_id INTEGER NOT NULL REFERENCES devices(id),
         phone TEXT NOT NULL,
+        direction TEXT NOT NULL DEFAULT 'outgoing',
         speaker INTEGER NOT NULL DEFAULT 0,
         conference_group TEXT,
         audio_file TEXT,
@@ -108,6 +110,16 @@ function call_db(): PDO
     if (! isset($cols['stream_audio'])) {
         $pdo->exec('ALTER TABLE calls ADD COLUMN stream_audio INTEGER NOT NULL DEFAULT 0');
     }
+    if (! isset($cols['direction'])) {
+        $pdo->exec("ALTER TABLE calls ADD COLUMN direction TEXT NOT NULL DEFAULT 'outgoing'");
+    }
+    $devCols = [];
+    foreach ($pdo->query('PRAGMA table_info(devices)')->fetchAll() as $col) {
+        $devCols[(string) $col['name']] = true;
+    }
+    if (! isset($devCols['auto_answer'])) {
+        $pdo->exec('ALTER TABLE devices ADD COLUMN auto_answer INTEGER NOT NULL DEFAULT 0');
+    }
 
     $pdo->exec("CREATE TABLE IF NOT EXISTS audio_clips (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,9 +150,58 @@ function call_db(): PDO
         attempted_at INTEGER NOT NULL
     )");
 
+    $pdo->exec("CREATE TABLE IF NOT EXISTS contacts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        notes TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )");
+    $pdo->exec('CREATE INDEX IF NOT EXISTS contacts_phone_idx ON contacts(phone)');
+
+    $pdo->exec("CREATE TABLE IF NOT EXISTS logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        level TEXT NOT NULL DEFAULT 'info' CHECK (level IN ('info','warn','error')),
+        source TEXT NOT NULL DEFAULT 'system',
+        message TEXT NOT NULL,
+        context TEXT,
+        created_at INTEGER NOT NULL
+    )");
+    $pdo->exec('CREATE INDEX IF NOT EXISTS logs_created_idx ON logs(id DESC)');
+
     @chmod($path, 0600);
 
     return $pdo;
+}
+
+function call_log(string $level, string $source, string $message, ?array $context = null): void
+{
+    try {
+        $lvl = strtolower(trim($level));
+        if (! in_array($lvl, ['info', 'warn', 'error'], true)) {
+            $lvl = 'info';
+        }
+        $src = substr(preg_replace('/[^a-zA-Z0-9._-]/', '', strtolower(trim($source))) ?: 'system', 0, 32);
+        $msg = substr(trim($message), 0, 500);
+        if ($msg === '') {
+            return;
+        }
+        $ctx = null;
+        if ($context !== null && $context !== []) {
+            $encoded = json_encode($context, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            $ctx = $encoded !== false ? substr($encoded, 0, 1000) : null;
+        }
+        $pdo = call_db();
+        $pdo->prepare(
+            'INSERT INTO logs (level, source, message, context, created_at) VALUES (?, ?, ?, ?, ?)'
+        )->execute([$lvl, $src, $msg, $ctx, time()]);
+
+        // Keep log table compact (latest 500 entries)
+        $pdo->exec('DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)');
+    } catch (Throwable) {
+        // Logging must never break normal request flow
+    }
 }
 
 function call_get_setting(string $key, ?string $default = null): ?string
@@ -289,6 +350,7 @@ function call_require_api_key(): array
 {
     $token = call_bearer_token();
     if ($token === '') {
+        call_log('warn', 'api', 'API request rejected: missing or malformed Bearer key');
         call_json(['error' => 'API key required (Bearer 64-char hex token).'], 401);
     }
     $hash = hash('sha256', $token);
@@ -297,6 +359,7 @@ function call_require_api_key(): array
     $stmt->execute([$hash]);
     $key = $stmt->fetch();
     if (! $key || ! hash_equals((string) $key['key_hash'], $hash)) {
+        call_log('warn', 'api', 'API request rejected: invalid or revoked API key');
         call_json(['error' => 'Invalid or revoked API key.'], 401);
     }
     $pdo->prepare('UPDATE api_keys SET last_used = ? WHERE id = ?')->execute([time(), $key['id']]);
@@ -308,11 +371,13 @@ function call_require_device(): array
 {
     $token = call_bearer_token();
     if ($token === '') {
+        call_log('warn', 'device', 'Device request rejected: missing Bearer token');
         call_json(['error' => 'Device authorization required.'], 401);
     }
     $headers = function_exists('getallheaders') ? getallheaders() : [];
     $deviceId = trim((string) ($_SERVER['HTTP_X_DEVICE_ID'] ?? $headers['X-Device-ID'] ?? $headers['x-device-id'] ?? ''));
     if (! preg_match('/^[A-Za-z0-9._:-]{1,128}$/', $deviceId)) {
+        call_log('warn', 'device', 'Device request rejected: invalid X-Device-ID header');
         call_json(['error' => 'Invalid X-Device-ID header.'], 400);
     }
 
@@ -322,6 +387,7 @@ function call_require_device(): array
     $stmt->execute([$hash]);
     $device = $stmt->fetch();
     if (! $device || ! hash_equals((string) $device['token_hash'], $hash)) {
+        call_log('warn', 'device', 'Device auth failed: invalid or revoked token', ['device_id' => substr($deviceId, 0, 12)]);
         call_json(['error' => 'Device authorization failed.'], 401);
     }
 
@@ -330,8 +396,10 @@ function call_require_device(): array
             ->execute([$deviceId, $device['id']]);
         $stmt->execute([$hash]);
         $device = $stmt->fetch();
+        call_log('info', 'device', "Device paired: {$device['label']}", ['device_db_id' => (int) $device['id']]);
     }
     if (! $device || ! is_string($device['device_id']) || ! hash_equals($device['device_id'], $deviceId)) {
+        call_log('warn', 'device', "Device token bound to another device: {$device['label']}", ['device_db_id' => (int) $device['id']]);
         call_json(['error' => 'Token is bound to another device.'], 403);
     }
 

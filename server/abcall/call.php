@@ -51,9 +51,13 @@ if ($method === 'GET' && ($action === 'poll' || $action === '')) {
         );
         $select->execute([$device['id']]);
         $row = $select->fetch();
+        $aaStmt = $pdo->prepare('SELECT auto_answer FROM devices WHERE id = ?');
+        $aaStmt->execute([$device['id']]);
+        $autoAnswer = (bool) $aaStmt->fetchColumn();
+
         if (! $row) {
             $pdo->exec('COMMIT');
-            call_json(['command' => 'none', 'call' => null]);
+            call_json(['command' => 'none', 'call' => null, 'auto_answer' => $autoAnswer]);
         }
 
         $pdo->prepare(
@@ -71,8 +75,10 @@ if ($method === 'GET' && ($action === 'poll' || $action === '')) {
 
         $pdo->exec('COMMIT');
         $cmd = ! empty($row['conference_group']) ? 'conference_call' : 'call';
+        call_log('info', 'call', "Dispatched {$cmd} #{$row['id']} to {$device['label']} → {$row['phone']}");
         call_json([
             'command' => $cmd,
+            'auto_answer' => $autoAnswer,
             'call' => [
                 'id' => (int) $row['id'],
                 'phone' => $row['phone'],
@@ -84,8 +90,27 @@ if ($method === 'GET' && ($action === 'poll' || $action === '')) {
         ]);
     } catch (Throwable $e) {
         try { $pdo->exec('ROLLBACK'); } catch (Throwable) {}
+        call_log('error', 'call', 'Call queue poll error: '.$e->getMessage());
         call_json(['error' => 'Call queue temporarily unavailable.'], 503);
     }
+}
+
+if ($method === 'POST' && $action === 'incoming') {
+    $rawPhone = trim((string) ($_POST['phone'] ?? 'unknown'));
+    $phone = substr(preg_replace('/[^0-9+]/', '', $rawPhone) ?? '', 0, 24);
+    if ($phone === '') {
+        $phone = 'unknown';
+    }
+    $now = time();
+    $pdo->prepare(
+        "INSERT INTO calls (target_device_id, phone, direction, speaker, status, created_at, updated_at)
+         VALUES (?, ?, 'incoming', 0, 'ringing', ?, ?)"
+    )->execute([$device['id'], $phone, $now, $now]);
+    $newId = (int) $pdo->lastInsertId();
+    $pdo->prepare("UPDATE devices SET current_call_state = 'ringing', current_call_phone = ?, last_seen = ? WHERE id = ?")
+        ->execute([$phone, $now, $device['id']]);
+    call_log('info', 'call', "Incoming call #{$newId} on {$device['label']} from {$phone}");
+    call_json(['ok' => true, 'id' => $newId, 'phone' => $phone, 'direction' => 'incoming', 'status' => 'ringing'], 201);
 }
 
 if ($method === 'POST' && $action === 'update') {
@@ -139,6 +164,14 @@ if ($method === 'POST' && $action === 'update') {
     }
     $pdo->prepare('UPDATE devices SET current_call_state = ?, current_call_phone = ?, last_seen = ? WHERE id = ?')
         ->execute([$devState, $phoneRow, $now, $device['id']]);
+
+    if ($status === 'failed') {
+        call_log('error', 'call', "Call #{$id} failed on {$device['label']}: ".($errorMsg !== '' ? $errorMsg : 'Unknown error'));
+    } elseif ($status === 'ended') {
+        call_log('info', 'call', "Call #{$id} ended on {$device['label']} ({$duration}s)");
+    } elseif ($status === 'active') {
+        call_log('info', 'call', "Call #{$id} active on {$device['label']}");
+    }
 
     call_json(['ok' => true, 'id' => (int) $id, 'status' => $status]);
 }
